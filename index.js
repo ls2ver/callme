@@ -92,6 +92,22 @@ function overlay(html) {
 }
 const closeOverlay = () => document.getElementById('pc_overlay')?.remove();
 
+let bookList = [];
+let lastAct = 0;
+// 다른 확장/테마가 click을 막아도 동작하도록 pointerup 단계에서도 처리 (중복 방지 포함)
+function rowAction(ev) {
+    const btn = ev.target?.closest?.('#pc_overlay .pc_call, #pc_overlay .pc_edit');
+    if (!btn) return;
+    const row = btn.closest('.pc_row');
+    const c = bookList.find(x => x.id === row?.dataset.id);
+    if (!c) return;
+    const now = Date.now();
+    if (now - lastAct < 700) return;
+    lastAct = now;
+    if (btn.classList.contains('pc_call')) safeStart(c);
+    else openEditor(c);
+}
+
 function safeStart(c) {
     try {
         console.log('[phone] startCall', c);
@@ -126,19 +142,12 @@ function openBook() {
                 <button class="pc_pill" id="pc_add">+ 추가</button>
                 <button class="pc_circle" id="pc_close"><i class="fa-solid fa-xmark"></i></button>
             </div>
-            <h1 class="pc_title">전화번호부</h1>
+            <h1 class="pc_title">전화번호부 <small class="pc_ver">v1.3</small></h1>
             <div class="pc_list">${rows || '<div class="pc_empty">연락처가 없어요. 추가 버튼으로 만들어 주세요.</div>'}</div>
         </div>`);
     el.querySelector('#pc_close').onclick = closeOverlay;
     el.querySelector('#pc_add').onclick = () => openEditor(null);
-    el.onclick = ev => {
-        const row = ev.target.closest('.pc_row');
-        if (!row) return;
-        const c = list.find(x => x.id === row.dataset.id);
-        if (!c) return;
-        if (ev.target.closest('.pc_call')) { ev.preventDefault(); safeStart(c); }
-        else if (ev.target.closest('.pc_edit')) { ev.preventDefault(); openEditor(c); }
-    };
+    bookList = list;
     el.onchange = async ev => {
         const inp = ev.target.closest('.pc_voice');
         if (!inp) return;
@@ -904,6 +913,8 @@ function mountButtons() {
 }
 
 jQuery(() => {
+    window.addEventListener('pointerup', rowAction, true);
+    window.addEventListener('click', rowAction, true);
     mountSettings();
     mountButtons();
     const ctx = getContext();
