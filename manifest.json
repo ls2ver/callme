@@ -1,11 +1,11 @@
 {
-    "display_name": "Phone Call",
+    "display_name": "Phone Call (전화)",
     "loading_order": 50,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
-    "author": "me",
-    "version": "0.1.0",
+    "author": "you",
+    "version": "1.0.0",
     "homePage": ""
 }
