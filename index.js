@@ -1,554 +1,198 @@
-/* SillyTavern Phone Call extension v0.1 */
-const MODULE = 'phone_call';
-const ctx = () => SillyTavern.getContext();
-
-const DEFAULTS = {
-    api: { mode: 'profile', profileId: '', url: 'https://openrouter.ai/api/v1', key: '', model: '', temperature: 0.8, cacheMarker: false },
-    tts: {
-        openai: { url: 'http://localhost:5050/v1', key: '', model: 'tts-1' },
-        eleven: { key: '', model: 'eleven_multilingual_v2' },
-    },
-    stt: { lang: 'en-US', bargeIn: false },
-    contextMode: 'full', // 'full' = same prompt as RP (card, persona, lorebook, chat) / 'light' = trimmed
-    historyCount: 8,   // recent RP messages sent to the AI
-    msgChars: 300,     // max chars kept per RP message
-    infoChars: 1500,   // max chars of character/NPC info
-    replyTokens: 120,  // max tokens per spoken reply
-    writeToChat: true,
-    npcs: [],        // {id, name, description, owner (avatar or ''), voice:{provider, voice}}
-    charVoices: [],  // {avatar, name, voice:{provider, voice}}
-    logs: [],        // {id, contactId, contactName, start, minutes, summary, transcript}
+/* SillyTavern Phone Call Beta */
+const MODULE='phone_call', ctx=()=>SillyTavern.getContext();
+const DEFAULTS={
+ api:{mode:'profile',profileId:'',url:'https://openrouter.ai/api/v1',key:'',model:'',temperature:0.8},
+ eleven:{key:'',ttsModel:'eleven_multilingual_v2',voiceId:'',sttModel:'scribe_v3_live'},
+ outputLanguage:'en',replyTokens:160,writeToChat:true,npcs:[],contactPrefs:{},logs:[]
 };
-
-/* ---------- settings helpers ---------- */
-function fill(obj, def) {
-    for (const k of Object.keys(def)) {
-        if (!(k in obj)) obj[k] = structuredClone(def[k]);
-        else if (def[k] && typeof def[k] === 'object' && !Array.isArray(def[k])) fill(obj[k], def[k]);
-    }
+function fill(o,d){for(const k of Object.keys(d)){if(!(k in o))o[k]=structuredClone(d[k]);else if(d[k]&&typeof d[k]==='object'&&!Array.isArray(d[k]))fill(o[k],d[k]);}}
+function S(){const e=ctx().extensionSettings;if(!e[MODULE])e[MODULE]={};fill(e[MODULE],DEFAULTS);return e[MODULE];}
+const save=()=>ctx().saveSettingsDebounced(),uid=()=>Math.random().toString(36).slice(2,10);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const LANG={en:'English',ko:'한국어',ja:'日本語',zh:'中文',es:'Español',fr:'Français',de:'Deutsch',it:'Italiano',pt:'Português',ru:'Русский'};
+let active=null,transcript=[],inCall=false,busy=false,queued=[],muted=false,startedAt=0,timer=null;
+let rpPrefix=null,ws=null,mic=null,audioCtx=null,processor=null,source=null,audio=null,mediaSource=null,sourceBuffer=null,bufferQueue=[],streamFinished=false,stopPlayback=null;
+const pref=id=>S().contactPrefs[id]||(S().contactPrefs[id]={});
+function getContacts(){
+ const c=ctx(),out=[],seen=new Set();
+ (c.characters||[]).forEach(ch=>{if(!ch?.avatar||seen.has(ch.avatar))return;seen.add(ch.avatar);const id='char:'+ch.avatar,p=pref(id),base=ch.name||'Character';
+  out.push({id,type:'char',identity:p.identity||base,saved:p.saved||base,img:p.img||('/thumbnail?type=avatar&file='+encodeURIComponent(ch.avatar)),info:[ch.description,ch.personality&&'Personality: '+ch.personality,ch.scenario&&'Scenario: '+ch.scenario].filter(Boolean).join('\n')});
+ });
+ S().npcs.forEach(n=>{const id='npc:'+n.id,p=pref(id),base=n.name||'NPC';out.push({id,type:'npc',identity:p.identity||base,saved:p.saved||base,img:p.img||'',info:n.description||''});});
+ return out;
 }
-function S() {
-    const es = ctx().extensionSettings;
-    if (!es[MODULE]) es[MODULE] = {};
-    fill(es[MODULE], DEFAULTS);
-    return es[MODULE];
+const clip=(t,n=6000)=>{t=String(t||'').replace(/<[^>]+>/g,'').trim();return t.length>n?t.slice(0,n)+'…':t;};
+async function captureRpPrompt(){
+ const c=ctx();let chat=null,prompt=null;
+ const onChat=d=>{if(!chat&&Array.isArray(d?.chat))chat=structuredClone(d.chat);};
+ const onPrompt=d=>{if(!prompt&&typeof d?.prompt==='string')prompt=d.prompt;};
+ c.eventSource.on(c.eventTypes.CHAT_COMPLETION_PROMPT_READY,onChat);
+ if(c.eventTypes.GENERATE_AFTER_COMBINING_PROMPTS)c.eventSource.on(c.eventTypes.GENERATE_AFTER_COMBINING_PROMPTS,onPrompt);
+ try{await c.generate('normal',{},true);}catch(e){console.warn('[phone_call] RP prompt capture failed',e);}
+ finally{c.eventSource.removeListener(c.eventTypes.CHAT_COMPLETION_PROMPT_READY,onChat);if(c.eventTypes.GENERATE_AFTER_COMBINING_PROMPTS)c.eventSource.removeListener(c.eventTypes.GENERATE_AFTER_COMBINING_PROMPTS,onPrompt);}
+ return chat?.length?chat:(prompt?[{role:'system',content:prompt}]:null);
 }
-const save = () => ctx().saveSettingsDebounced();
-const getPath = (o, p) => p.split('.').reduce((a, k) => a?.[k], o);
-const setPath = (o, p, v) => { const ks = p.split('.'); const l = ks.pop(); ks.reduce((a, k) => a[k], o)[l] = v; };
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const uid = () => Math.random().toString(36).slice(2, 10);
-const newVoice = () => ({ provider: 'browser', voice: '' });
-
-/* ---------- contacts ---------- */
-function fixMacros(text, name) {
-    const c = ctx();
-    return String(text || '').replace(/\{\{char\}\}/gi, name).replace(/\{\{user\}\}/gi, c.name1);
+function rules(){
+ const lang=LANG[S().outputLanguage]||S().outputLanguage;
+ return `[LIVE PHONE CALL]\nYou are ${active.identity}, speaking with ${ctx().name1} on a live phone call. Stay fully in character using the supplied RP context.\nThe caller may speak any language and may switch languages mid-sentence. Understand the caller's words as spoken; do not translate their words before understanding them. Respond ONLY in ${lang}. Do not comment on language switching unless it naturally fits the conversation. Use concise, natural spoken dialogue only. No narration, action tags, markdown, or speaking for the caller.`;
 }
-
-function getContacts() {
-    const c = ctx(), s = S(), out = [], seen = new Set();
-    const addChar = (ch) => {
-        if (!ch || seen.has(ch.avatar)) return;
-        seen.add(ch.avatar);
-        const v = s.charVoices.find((x) => x.avatar === ch.avatar)?.voice;
-        out.push({
-            id: 'char:' + ch.avatar, type: 'char', name: ch.name,
-            img: `/thumbnail?type=avatar&file=${encodeURIComponent(ch.avatar)}`,
-            info: [ch.description, ch.personality && `성격: ${ch.personality}`, ch.scenario && `상황: ${ch.scenario}`]
-                .filter(Boolean).map((t) => fixMacros(t, ch.name)).join('\n'),
-            voice: v || newVoice(), hasVoice: !!v,
-        });
-    };
-    if (c.groupId) {
-        const g = c.groups.find((x) => x.id == c.groupId);
-        g?.members.forEach((av) => addChar(c.characters.find((x) => x.avatar === av)));
-    } else if (c.characterId !== undefined && c.characters[c.characterId]) {
-        addChar(c.characters[c.characterId]);
-    }
-    s.npcs.filter((n) => !n.owner || seen.has(n.owner)).forEach((n) => out.push({
-        id: 'npc:' + n.id, type: 'npc', name: n.name, img: '',
-        info: fixMacros(n.description, n.name), voice: n.voice, hasVoice: !!n.voice?.voice,
-    }));
-    return out;
+function messages(){
+ const m=rpPrefix?structuredClone(rpPrefix):[];
+ m.push({role:'system',content:rules()});
+ transcript.forEach(t=>m.push({role:t.role,content:t.text}));
+ if(!transcript.length)m.push({role:'user',content:'The call just connected. Greet the caller naturally.'});
+ return m;
 }
-
-/* ---------- AI ---------- */
-const clip = (t, n) => {
-    t = String(t || '').replace(/```[\s\S]*?```/g, '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
-    return t.length > n ? t.slice(0, n) + '…' : t;
-};
-
-let sysCache = '';
-let rpPrefix = null;
-
-// Capture the exact prompt SillyTavern would send for the next RP reply
-// (card, persona, lorebook, chat history, preset) using a dry run.
-async function captureRpPrompt() {
-    const c = ctx();
-    let chat = null, text = null;
-    const onChat = (d) => { if (!chat && Array.isArray(d?.chat)) chat = structuredClone(d.chat); };
-    const onText = (d) => { if (!text && typeof d?.prompt === 'string') text = d.prompt; };
-    c.eventSource.on(c.eventTypes.CHAT_COMPLETION_PROMPT_READY, onChat);
-    if (c.eventTypes.GENERATE_AFTER_COMBINING_PROMPTS) c.eventSource.on(c.eventTypes.GENERATE_AFTER_COMBINING_PROMPTS, onText);
-    try { await c.generate('normal', {}, true); }
-    catch (e) { console.warn('[phone_call] dry run failed', e); }
-    finally {
-        c.eventSource.removeListener(c.eventTypes.CHAT_COMPLETION_PROMPT_READY, onChat);
-        if (c.eventTypes.GENERATE_AFTER_COMBINING_PROMPTS) c.eventSource.removeListener(c.eventTypes.GENERATE_AFTER_COMBINING_PROMPTS, onText);
-    }
-    if (chat?.length) return chat;
-    if (text) return [{ role: 'system', content: text }];
-    return null;
+async function callAI(msgs,max=S().replyTokens){
+ const c=ctx(),a=S().api;let text='';
+ if(a.mode==='profile'){if(!a.profileId)throw Error('Connection Manager 프로필을 선택해줘.');const r=await c.ConnectionManagerRequestService.sendRequest(a.profileId,msgs,max);text=r?.content??'';}
+ else if(a.mode==='custom'){const r=await fetch(a.url.replace(/\/$/,'')+'/chat/completions',{method:'POST',headers:{'Content-Type':'application/json',...(a.key?{Authorization:'Bearer '+a.key}:{})},body:JSON.stringify({model:a.model,messages:msgs,max_tokens:max,temperature:a.temperature})});if(!r.ok)throw Error('LLM API 오류 '+r.status);text=(await r.json()).choices?.[0]?.message?.content||'';}
+ else text=await c.generateRaw({prompt:msgs,responseLength:max});
+ return String(text).replace(/<think>[\s\S]*?<\/think>/g,'').trim();
 }
-
-function callRules(ct, withInfo) {
-    const s = S(), user = ctx().name1;
-    const past = s.logs.filter((l) => l.contactId === ct.id).slice(-3).map((l) => `- ${clip(l.summary, 300)}`).join('\n');
-    const who = ct.type === 'npc' && withInfo
-        ? `You play ${ct.name}: ${clip(ct.info, s.infoChars) || 'no details'}. Ignore any earlier instruction to play another character.`
-        : `You play ${ct.name}.`;
-    return [
-        `[PHONE CALL] ${user} is now on a live phone call with ${ct.name}. ${who}`,
-        past && `Earlier calls:\n${past}`,
-        `Rules: spoken words only, 1-2 short casual sentences. No actions, narration, emojis or quotes. Never speak for ${user}. English only.`,
-    ].filter(Boolean).join('\n');
+const clean=t=>String(t).replace(/\*[^*]*\*/g,'').replace(/<[^>]+>/g,'').replace(/["“”]/g,'').replace(/\s+/g,' ').trim();
+function stopTTS(){
+ if(audio){audio.pause();audio.src='';audio=null;}
+ try{if(mediaSource?.readyState==='open')mediaSource.endOfStream();}catch{}
+ bufferQueue=[];streamFinished=true;
+ if(stopPlayback){const done=stopPlayback;stopPlayback=null;done();}
+ mediaSource=null;sourceBuffer=null;
 }
-
-// Light mode: trimmed prompt built by this extension (no lorebook).
-function buildSystem(ct) {
-    const c = ctx(), s = S(), user = c.name1;
-    const persona = clip(c.powerUserSettings?.persona_description, 500);
-    const history = s.historyCount > 0 ? c.chat
-        .filter((m) => m.mes && (!m.is_system || m.extra?.type === 'narrator'))
-        .slice(-s.historyCount)
-        .map((m) => `${m.name}: ${clip(m.mes, s.msgChars)}`).join('\n') : '';
-    return [
-        `You are ${ct.name} on a live phone call with ${user}. Stay in character.`,
-        `[${ct.name}]\n${clip(ct.info, s.infoChars) || 'No details.'}`,
-        persona && `[${user}]\n${persona}`,
-        history && `[Recent story events; ${ct.name} only knows what they plausibly would]\n${history}`,
-        callRules(ct, false),
-    ].filter(Boolean).join('\n\n');
+function appendAudio(){
+ if(!sourceBuffer||sourceBuffer.updating)return;
+ if(bufferQueue.length){try{sourceBuffer.appendBuffer(bufferQueue.shift());}catch(e){console.warn('[phone_call] audio append',e);}return;}
+ if(streamFinished&&mediaSource?.readyState==='open'){try{mediaSource.endOfStream();}catch{}}
 }
-
-// Append-only: the prefix (RP prompt + call rules) never changes during a call and the
-// transcript only grows at the end, so the provider's prompt cache keeps hitting.
-function buildMessages(transcript) {
-    const a = S().api;
-    const mark = a.mode === 'custom' && a.cacheMarker;
-    const stable = (text) => ({ role: 'system', content: mark ? [{ type: 'text', text, cache_control: { type: 'ephemeral' } }] : text });
-    const msgs = rpPrefix
-        ? [...structuredClone(rpPrefix), stable(callRules(contact, true))]
-        : [stable(sysCache)];
-    transcript.forEach((t) => msgs.push({ role: t.role, content: t.text }));
-    if (!transcript.length) msgs.push({ role: 'user', content: '(Call connected. Answer and greet.)' });
-    return msgs;
+async function speak(text){
+ const cfg=S().eleven;if(!cfg.key||!cfg.voiceId)throw Error('ElevenLabs API Key와 Voice ID를 설정해줘.');
+ stopTTS();
+ const res=await fetch('https://api.elevenlabs.io/v1/text-to-speech/'+encodeURIComponent(cfg.voiceId)+'/stream?output_format=mp3_44100_128',{method:'POST',headers:{'Content-Type':'application/json','xi-api-key':cfg.key},body:JSON.stringify({text,model_id:cfg.ttsModel||'eleven_multilingual_v2'})});
+ if(!res.ok)throw Error('ElevenLabs TTS 오류 '+res.status+': '+(await res.text()).slice(0,160));
+ if(!res.body||!window.MediaSource||!MediaSource.isTypeSupported('audio/mpeg')){
+  const blob=await res.blob();return new Promise(resolve=>{const url=URL.createObjectURL(blob),el=new Audio(url);audio=el;stopPlayback=()=>{URL.revokeObjectURL(url);audio=null;resolve();};el.onended=el.onerror=()=>{if(stopPlayback){const d=stopPlayback;stopPlayback=null;d();}};el.play().catch(()=>{if(stopPlayback){const d=stopPlayback;stopPlayback=null;d();}});});
+ }
+ return new Promise(async(resolve,reject)=>{
+  stopPlayback=resolve;const ms=new MediaSource();mediaSource=ms;const el=new Audio();audio=el;el.src=URL.createObjectURL(ms);
+  ms.addEventListener('sourceopen',async()=>{
+   try{sourceBuffer=ms.addSourceBuffer('audio/mpeg');sourceBuffer.addEventListener('updateend',appendAudio);el.onended=()=>{audio=null;stopPlayback=null;resolve();};el.onerror=()=>{audio=null;stopPlayback=null;resolve();};await el.play().catch(()=>{});
+    const reader=res.body.getReader();while(true){const {done,value}=await reader.read();if(done)break;bufferQueue.push(value.buffer.slice(value.byteOffset,value.byteOffset+value.byteLength));appendAudio();}
+    streamFinished=true;appendAudio();
+   }catch(e){streamFinished=true;try{ms.endOfStream();}catch{}stopPlayback=null;reject(e);}
+  },{once:true});
+ });
 }
-
-async function callAI(messages, maxTokens = S().replyTokens) {
-    const c = ctx(), a = S().api;
-    let text = '';
-    if (a.mode === 'profile') {
-        if (!a.profileId) throw new Error('연결 프로필을 선택하세요.');
-        const r = await c.ConnectionManagerRequestService.sendRequest(a.profileId, messages, maxTokens);
-        text = r?.content ?? '';
-    } else if (a.mode === 'custom') {
-        const res = await fetch(a.url.replace(/\/$/, '') + '/chat/completions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...(a.key ? { Authorization: 'Bearer ' + a.key } : {}) },
-            body: JSON.stringify({ model: a.model, messages, max_tokens: maxTokens, temperature: a.temperature }),
-        });
-        if (!res.ok) throw new Error(`API 오류 ${res.status}: ${(await res.text()).slice(0, 200)}`);
-        const j = await res.json();
-        text = j.choices?.[0]?.message?.content ?? '';
-    } else {
-        text = await c.generateRaw({ prompt: messages, responseLength: maxTokens });
-    }
-    return String(text).replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+function stopSTT(){
+ if(ws){try{ws.close();}catch{}ws=null;}
+ if(processor){try{processor.disconnect();}catch{}processor=null;}
+ if(source){try{source.disconnect();}catch{}source=null;}
+ if(audioCtx){try{audioCtx.close();}catch{}audioCtx=null;}
+ if(mic){mic.getTracks().forEach(t=>t.stop());mic=null;}
 }
-
-const cleanSpeech = (t) => t.replace(/\*[^*]*\*/g, '').replace(/["“”]/g, '').replace(/\s+/g, ' ').trim();
-
-/* ---------- TTS ---------- */
-let audioEl = null, pendingSpeak = null;
-
-function stopSpeech() {
-    try { speechSynthesis.cancel(); } catch { /* ignore */ }
-    if (audioEl) { audioEl.pause(); audioEl = null; }
-    if (pendingSpeak) { pendingSpeak(); pendingSpeak = null; }
+function base64(bytes){let s='';for(let i=0;i<bytes.length;i+=0x8000)s+=String.fromCharCode(...bytes.subarray(i,i+0x8000));return btoa(s);}
+async function startSTT(){
+ const key=S().eleven.key;if(!key)throw Error('ElevenLabs API Key를 설정해줘.');
+ // Client-side use of a single-use token. The API key remains in local extension settings;
+ // a private server-side token broker is safer for shared/public deployments.
+ const tokenResponse=await fetch('https://api.elevenlabs.io/v1/single-use-token/realtime_scribe',{method:'POST',headers:{'xi-api-key':key}});
+ if(!tokenResponse.ok)throw Error('Scribe 토큰 발급 실패 '+tokenResponse.status);
+ const tokenData=await tokenResponse.json();if(!tokenData.token)throw Error('Scribe 토큰 응답에 token이 없어.');
+ const q=new URLSearchParams({model_id:S().eleven.sttModel||'scribe_v3_live',token:tokenData.token,audio_format:'pcm_16000',commit_strategy:'vad',vad_silence_threshold_secs:'0.75',multilang_mode:'true'});
+ const socket=new WebSocket('wss://api.elevenlabs.io/v1/speech-to-text/realtime?'+q.toString());ws=socket;
+ await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=()=>reject(Error('Scribe WebSocket 연결 실패'));});
+ socket.onmessage=e=>{let d;try{d=JSON.parse(e.data);}catch{return;}
+  if(d.message_type==='partial_transcript')$('#pc_interim').text(d.text||'');
+  if(d.message_type==='committed_transcript'&&d.text?.trim()){$('#pc_interim').text('');onUser(d.text.trim());}
+  if(d.message_type==='error'||d.message_type==='quota_exceeded'||d.message_type==='rate_limited')toastr.error(d.error||d.message_type);
+ };
+ socket.onclose=()=>{if(inCall&&!muted&&!busy)setStatus('음성 인식 연결이 끊겼어.');};
+ mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+ audioCtx=new (window.AudioContext||window.webkitAudioContext)();await audioCtx.resume();
+ source=audioCtx.createMediaStreamSource(mic);processor=audioCtx.createScriptProcessor(4096,1,1);
+ processor.onaudioprocess=e=>{
+  const output=e.outputBuffer.getChannelData(0);output.fill(0);
+  if(!ws||ws.readyState!==WebSocket.OPEN||muted||!inCall)return;
+  const input=e.inputBuffer.getChannelData(0),ratio=audioCtx.sampleRate/16000,len=Math.floor(input.length/ratio),pcm=new Int16Array(len);
+  for(let i=0;i<len;i++){const x=input[Math.floor(i*ratio)];pcm[i]=Math.max(-1,Math.min(1,x))*(x<0?32768:32767);}
+  if(pcm.length)ws.send(JSON.stringify({message_type:'input_audio_chunk',audio_base_64:base64(new Uint8Array(pcm.buffer))}));
+ };
+ source.connect(processor);processor.connect(audioCtx.destination);
 }
-
-async function speak(text, voice) {
-    const t = S().tts;
-    voice = voice || newVoice();
-    if (voice.provider === 'browser') {
-        return new Promise((res) => {
-            pendingSpeak = res;
-            const u = new SpeechSynthesisUtterance(text);
-            const v = speechSynthesis.getVoices().find((x) => x.name === voice.voice);
-            if (v) u.voice = v;
-            u.lang = S().stt.lang;
-            u.onend = u.onerror = () => { pendingSpeak = null; res(); };
-            speechSynthesis.speak(u);
-        });
-    }
-    let r;
-    if (voice.provider === 'openai') {
-        const o = t.openai;
-        r = await fetch(o.url.replace(/\/$/, '') + '/audio/speech', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...(o.key ? { Authorization: 'Bearer ' + o.key } : {}) },
-            body: JSON.stringify({ model: o.model, input: text, voice: voice.voice }),
-        });
-    } else {
-        r = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voice.voice)}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'xi-api-key': t.eleven.key },
-            body: JSON.stringify({ text, model_id: t.eleven.model }),
-        });
-    }
-    if (!r.ok) throw new Error(`TTS 오류 ${r.status}`);
-    const blob = await r.blob();
-    return new Promise((res) => {
-        pendingSpeak = res;
-        const a = new Audio(URL.createObjectURL(blob));
-        audioEl = a;
-        a.onended = a.onerror = () => { pendingSpeak = null; res(); };
-        a.play().catch(() => { pendingSpeak = null; res(); });
-    });
+function status(t){$('#pc_status').text(t);}
+function renderTranscript(){const box=$('#pc_log').empty();transcript.forEach(t=>box.append(`<div class="pc_line pc_${t.role}">${esc(t.text)}</div>`));box.scrollTop(box[0].scrollHeight);}
+async function startCall(ct){
+ active=ct;transcript=[];queued=[];inCall=true;busy=false;muted=false;startedAt=Date.now();rpPrefix=null;
+ $('#pc_book').hide();$('#pc_call').css('display','flex');$('#pc_name').text(ct.saved);$('#pc_avatar').css('background-image',ct.img?`url("${ct.img}")`:'none').text(ct.img?'':ct.saved.slice(0,1));
+ renderTranscript();timer=setInterval(()=>{const n=Math.floor((Date.now()-startedAt)/1000);$('#pc_time').text(String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0'));},1000);
+ status('RP 컨텍스트 불러오는 중…');try{rpPrefix=await captureRpPrompt();if(!rpPrefix)toastr.warning('RP 프롬프트를 가져오지 못했어.');}catch(e){console.warn(e);}
+ if(inCall)await aiTurn();
 }
-
-/* ---------- STT ---------- */
-let rec = null, wantListen = false;
-
-function startRec() {
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) { toastr.error('이 브라우저는 음성 인식을 지원하지 않습니다. Chrome/Edge를 쓰거나 텍스트로 입력하세요.'); return; }
-    rec = new SR();
-    rec.lang = S().stt.lang;
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.onresult = (e) => {
-        for (let i = e.resultIndex; i < e.results.length; i++) {
-            const r = e.results[i], txt = r[0].transcript.trim();
-            if (!r.isFinal) {
-                $('#pc_interim').text(txt);
-                if (speaking && S().stt.bargeIn && txt.length >= 2) stopSpeech();
-            } else {
-                $('#pc_interim').text('');
-                if (txt) onUser(txt);
-            }
-        }
-    };
-    rec.onend = () => { if (wantListen && inCall) { try { rec.start(); } catch { /* already started */ } } };
-    rec.onerror = (e) => { if (e.error === 'not-allowed') { wantListen = false; toastr.error('마이크 권한이 필요합니다. (HTTPS 또는 localhost에서만 동작)'); } };
-    try { rec.start(); } catch { /* ignore */ }
+function onUser(text){if(!inCall)return;if(busy){queued.push(text);return;}transcript.push({role:'user',text});renderTranscript();aiTurn();}
+async function aiTurn(){
+ busy=true;stopSTT();status('생각하는 중…');
+ try{const raw=await callAI(messages());if(!inCall)return;const reply=clean(raw);if(reply){transcript.push({role:'assistant',text:reply});renderTranscript();status('말하는 중…');await speak(reply);}}
+ catch(e){console.error('[phone_call]',e);toastr.error(String(e.message||e));}
+ busy=false;if(!inCall)return;
+ if(queued.length){queued.splice(0).forEach(t=>transcript.push({role:'user',text:t}));renderTranscript();return aiTurn();}
+ if(!muted){try{await startSTT();status('듣는 중');}catch(e){status('마이크 연결 실패');toastr.error(String(e.message||e));}}else status('마이크 꺼짐');
 }
-
-function setListen(on) {
-    wantListen = on;
-    if (on) { if (!rec) startRec(); else { try { rec.start(); } catch { /* running */ } } }
-    else if (rec) { try { rec.abort(); } catch { /* ignore */ } }
+async function summarize(){
+ const body=transcript.map(t=>(t.role==='user'?ctx().name1:active.saved)+': '+t.text).join('\n');
+ return (await callAI([{role:'system',content:`Summarize the phone call between ${ctx().name1} and ${active.identity} in 2-3 concise sentences, third person, English. Include topics, plans, emotions and new facts. Summary only.`},{role:'user',content:body}],140))||'(no summary)';
 }
-
-/* ---------- call state ---------- */
-let inCall = false, busy = false, speaking = false, muted = false;
-let contact = null, transcript = [], queued = [], startedAt = 0, timer = null;
-
-function setStatus(t) { $('#pc_status').text(t); }
-
-function renderTranscript() {
-    const box = $('#pc_log').empty();
-    transcript.forEach((t) => box.append(`<div class="pc_line pc_${t.role}">${esc(t.text)}</div>`));
-    box.scrollTop(box[0].scrollHeight);
+async function hangup(){
+ if(!inCall)return;inCall=false;clearInterval(timer);stopSTT();stopTTS();const minutes=Math.max(1,Math.round((Date.now()-startedAt)/60000));
+ if(transcript.some(t=>t.role==='user')){status('통화 요약 중…');let summary='';try{summary=await summarize();}catch(e){summary='(요약 실패) '+e.message;}
+  S().logs.push({id:uid(),contactId:active.id,contactName:active.saved,start:startedAt,minutes,summary,transcript:structuredClone(transcript)});save();
+  if(S().writeToChat){const line=`📞 Phone call with ${active.identity} (${minutes} min): ${summary}`.replace(/\|/g,'/').replace(/\{\{/g,'{ {').replace(/\s*\n\s*/g,' ');try{await ctx().executeSlashCommandsWithOptions('/sys '+line);}catch(e){console.warn(e);}}
+  toastr.success('통화 요약을 저장했어.');renderSettings();
+ }
+ closePhone();
 }
-
-async function startCall(ct) {
-    contact = ct; transcript = []; queued = []; inCall = true; muted = false; busy = false;
-    startedAt = Date.now();
-    sysCache = buildSystem(ct);
-    rpPrefix = null;
-    $('#pc_book').hide(); $('#pc_call').css('display', 'flex');
-    $('#pc_name').text(ct.name);
-    $('#pc_avatar').css('background-image', ct.img ? `url("${ct.img}")` : 'none').text(ct.img ? '' : ct.name.slice(0, 1));
-    $('#pc_mute').removeClass('active');
-    renderTranscript();
-    timer = setInterval(() => {
-        const sec = Math.floor((Date.now() - startedAt) / 1000);
-        $('#pc_time').text(String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0'));
-    }, 1000);
-    setStatus('RP 컨텍스트 불러오는 중...');
-    if (S().contextMode === 'full') {
-        rpPrefix = await captureRpPrompt();
-        if (!rpPrefix) toastr.warning('RP 프롬프트를 가져오지 못해 가벼운 모드로 진행합니다. (그룹 채팅 등에서 발생할 수 있음)');
-    }
-    if (!inCall) return;
-    setStatus('연결 중...');
-    await aiTurn();
+function buildOverlay(){
+ if($('#pc_overlay').length)return;
+ $('body').append(`<div id="pc_overlay"><div id="pc_phone">
+ <div id="pc_book"><div class="pc_head"><span>전화번호부</span><button id="pc_close" class="pc_icon fa-solid fa-xmark"></button></div><div id="pc_list"></div></div>
+ <div id="pc_call"><div id="pc_avatar"></div><div id="pc_name"></div><div id="pc_meta"><span id="pc_status"></span><span id="pc_time">00:00</span></div><div id="pc_log"></div><div id="pc_interim"></div><div id="pc_inputrow"><input id="pc_text" type="text" placeholder="텍스트로 입력하기"><button id="pc_send" class="pc_icon fa-solid fa-paper-plane"></button></div><div id="pc_btns"><button id="pc_mute" class="pc_round fa-solid fa-microphone"></button><button id="pc_hang" class="pc_round fa-solid fa-phone-slash"></button></div></div>
+ </div></div>`);
+ $('#pc_close').on('click',closePhone);$('#pc_hang').on('click',hangup);
+ $('#pc_mute').on('click',async function(){muted=!muted;$(this).toggleClass('active',muted).toggleClass('fa-microphone',!muted).toggleClass('fa-microphone-slash',muted);if(muted){stopSTT();status('마이크 꺼짐');}else if(!busy){try{await startSTT();status('듣는 중');}catch(e){toastr.error(String(e.message||e));}}});
+ const send=()=>{const v=$('#pc_text').val().trim();if(v){$('#pc_text').val('');onUser(v);}};$('#pc_send').on('click',send);$('#pc_text').on('keydown',e=>{if(e.key==='Enter')send();});
 }
-
-function onUser(text) {
-    if (!inCall) return;
-    if (busy) { queued.push(text); return; }
-    transcript.push({ role: 'user', text });
-    renderTranscript();
-    aiTurn();
+function openPhone(){
+ buildOverlay();const list=$('#pc_list').empty(),contacts=getContacts();
+ if(!contacts.length)list.append('<div class="pc_empty">등록된 캐릭터 카드가 없어.</div>');
+ contacts.forEach(ct=>{const item=$(`<div class="pc_contact"><div class="pc_thumb"></div><div class="pc_cinfo"><div class="pc_cname">${esc(ct.saved)}</div><div class="pc_csub">${esc(ct.identity)}</div></div><span class="fa-solid fa-phone pc_callicon"></span></div>`);
+  item.find('.pc_thumb').css('background-image',ct.img?`url("${ct.img}")`:'none').text(ct.img?'':ct.saved.slice(0,1));item.on('click',()=>startCall(ct));list.append(item);
+ });
+ $('#pc_call').hide();$('#pc_book').show();$('#pc_overlay').css('display','flex');
 }
-
-async function aiTurn() {
-    busy = true;
-    if (!S().stt.bargeIn) setListen(false);
-    setStatus('...');
-    try {
-        const raw = await callAI(buildMessages(transcript));
-        if (!inCall) return;
-        const reply = cleanSpeech(raw);
-        if (reply) {
-            transcript.push({ role: 'assistant', text: reply });
-            renderTranscript();
-            setStatus('말하는 중');
-            speaking = true;
-            try { await speak(reply, contact.voice); } finally { speaking = false; }
-        }
-    } catch (e) {
-        console.error('[phone_call]', e);
-        toastr.error(String(e.message || e));
-    }
-    busy = false;
-    if (!inCall) return;
-    if (queued.length) {
-        queued.splice(0).forEach((q) => transcript.push({ role: 'user', text: q }));
-        renderTranscript();
-        return aiTurn();
-    }
-    if (!muted) setListen(true);
-    setStatus(muted ? '마이크 꺼짐 (텍스트 입력 가능)' : '듣는 중');
+function closePhone(){if(inCall){hangup();return;}$('#pc_overlay').hide();}
+function renderSettings(){
+ const root=$('#pc_settings');if(!root.length)return;const s=S(),c=ctx(),profiles=c.extensionSettings.connectionManager?.profiles||[];
+ root.html(`<h4>통화에 사용할 LLM</h4><label>연결 방식<select class="text_pole" data-path="api.mode" data-rerender><option value="profile">Connection Manager 프로필</option><option value="custom">OpenAI 호환 API 직접 입력</option><option value="main">현재 메인 API</option></select></label>
+ ${s.api.mode==='profile'?`<label>프로필<select class="text_pole" data-path="api.profileId"><option value="">선택</option>${profiles.map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}</select></label>`:''}
+ ${s.api.mode==='custom'?`<label>Base URL<input class="text_pole" data-path="api.url"></label><label>API Key<input class="text_pole" type="password" data-path="api.key"></label><label>Model<input class="text_pole" data-path="api.model"></label><label>Temperature<input class="text_pole" type="number" step=".1" data-path="api.temperature"></label>`:''}
+ <h4>ElevenLabs</h4><label>API Key<input class="text_pole" type="password" data-path="eleven.key" autocomplete="off"></label>
+ <label>TTS Model ID<input class="text_pole" data-path="eleven.ttsModel" placeholder="eleven_multilingual_v2"></label><small>원하는 모델 ID로 언제든 바꿀 수 있어.</small>
+ <label>Voice ID<input class="text_pole" data-path="eleven.voiceId"></label>
+ <label>STT Model ID<input class="text_pole" data-path="eleven.sttModel" placeholder="scribe_v3_live"></label><small>Scribe v3 Live · 혼합 언어 인식. 입력 언어 설정은 없어.</small>
+ <label>상대방 출력 언어<select class="text_pole" data-path="outputLanguage">${Object.entries(LANG).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select></label>
+ <label>답변 최대 토큰<input class="text_pole" type="number" min="50" max="500" data-path="replyTokens"></label>
+ <label><input type="checkbox" data-path="writeToChat"> 통화 요약을 RP 채팅에 기록</label>
+ <h4>전화번호부</h4><small>모든 캐릭터 카드가 자동으로 표시돼. 구분 이름, 저장명, 프로필 사진 URL을 수정할 수 있어.</small>
+ ${getContacts().map(ct=>{const p=pref(ct.id);return `<div class="pc_card"><b>${esc(ct.saved)}</b><label>캐릭터 구분 이름<input class="text_pole" data-pref="${esc(ct.id)}.identity" value="${esc(p.identity||ct.identity)}"></label><label>전화번호부 저장명<input class="text_pole" data-pref="${esc(ct.id)}.saved" value="${esc(p.saved||ct.saved)}"></label><label>프로필 사진 URL<input class="text_pole" data-pref="${esc(ct.id)}.img" value="${esc(p.img||'')}" placeholder="기본 캐릭터 이미지 사용"></label></div>`;}).join('')}
+ <h4>수동 NPC</h4>${s.npcs.map((n,i)=>`<div class="pc_card"><label>이름<input class="text_pole" data-path="npcs.${i}.name"></label><label>설정<textarea class="text_pole" rows="3" data-path="npcs.${i}.description"></textarea></label><button class="menu_button pc_delnpc" data-i="${i}">삭제</button></div>`).join('')}
+ <button id="pc_addnpc" class="menu_button">+ NPC 추가</button><h4>통화 기록</h4>${s.logs.slice().reverse().map(l=>`<div class="pc_card"><b>${esc(l.contactName)}</b><small>${new Date(l.start).toLocaleString()} · ${l.minutes}분</small><div>${esc(l.summary)}</div><button class="menu_button pc_dellog" data-id="${l.id}">삭제</button></div>`).join('')||'<small>기록 없음</small>'}`);
+ root.find('[data-path]').each(function(){const el=$(this),v=el.attr('type')==='checkbox'?getPath(s,el.attr('data-path')):getPath(s,el.attr('data-path'));if(el.attr('type')==='checkbox')el.prop('checked',!!v);else el.val(v??'');});
+ root.find('[data-path]').on('change',function(){const el=$(this),path=el.attr('data-path'),value=el.attr('type')==='checkbox'?el.prop('checked'):el.attr('type')==='number'?Number(el.val()):el.val(),keys=path.split('.'),last=keys.pop();keys.reduce((o,k)=>o[k],s)[last]=value;save();if(el.is('[data-rerender]'))renderSettings();});
+ root.find('[data-pref]').on('change',function(){const m=$(this).attr('data-pref').match(/^(.*)\.(identity|saved|img)$/);if(m){pref(m[1])[m[2]]=$(this).val();save();}});
+ root.find('.pc_delnpc').on('click',function(){s.npcs.splice(Number($(this).data('i')),1);save();renderSettings();});
+ root.find('.pc_dellog').on('click',function(){s.logs=s.logs.filter(l=>l.id!==$(this).data('id'));save();renderSettings();});
+ $('#pc_addnpc').on('click',()=>{s.npcs.push({id:uid(),name:'New NPC',description:''});save();renderSettings();});
 }
-
-async function summarize() {
-    const user = ctx().name1;
-    const body = transcript.map((t) => `${t.role === 'user' ? user : contact.name}: ${t.text}`).join('\n');
-    const messages = [
-        { role: 'system', content: `Summarize this phone call between ${user} and ${contact.name} in 2-3 short sentences, third person, English. Include topics, plans made, emotions, new facts. Output the summary only.` },
-        { role: 'user', content: body },
-    ];
-    return (await callAI(messages, 150)) || '(no summary)';
-}
-
-async function hangup() {
-    if (!inCall) return;
-    inCall = false; wantListen = false;
-    clearInterval(timer);
-    if (rec) { try { rec.abort(); } catch { /* ignore */ } rec = null; }
-    stopSpeech();
-
-    const minutes = Math.max(1, Math.round((Date.now() - startedAt) / 60000));
-    if (transcript.some((t) => t.role === 'user')) {
-        setStatus('통화 요약 중...');
-        let summary;
-        try { summary = await summarize(); } catch (e) { summary = '(요약 실패) ' + e.message; }
-        const log = {
-            id: uid(), contactId: contact.id, contactName: contact.name, start: startedAt, minutes, summary,
-            transcript: transcript.map((t) => ({ role: t.role, text: t.text })),
-        };
-        S().logs.push(log);
-        save();
-        if (S().writeToChat) {
-            const line = `📞 Phone call with ${contact.name} (${minutes} min): ${summary}`
-                .replace(/\|/g, '/').replace(/\{\{/g, '{ {').replace(/\s*\n\s*/g, ' ');
-            try { await ctx().executeSlashCommandsWithOptions('/sys ' + line); }
-            catch (e) { console.error('[phone_call] chat write failed', e); }
-        }
-        toastr.success('통화 요약이 저장되었습니다.');
-        renderSettings();
-    }
-    closePhone();
-}
-
-/* ---------- phone UI ---------- */
-function buildOverlay() {
-    if ($('#pc_overlay').length) return;
-    $('body').append(`
-    <div id="pc_overlay">
-      <div id="pc_phone">
-        <div id="pc_book">
-          <div class="pc_head"><span>전화번호부</span><button id="pc_close" class="pc_icon fa-solid fa-xmark" title="닫기"></button></div>
-          <div id="pc_list"></div>
-        </div>
-        <div id="pc_call">
-          <div id="pc_avatar"></div>
-          <div id="pc_name"></div>
-          <div id="pc_meta"><span id="pc_status"></span><span id="pc_time">00:00</span></div>
-          <div id="pc_log"></div>
-          <div id="pc_interim"></div>
-          <div id="pc_inputrow"><input id="pc_text" type="text" placeholder="텍스트로 말하기"><button id="pc_send" class="pc_icon fa-solid fa-paper-plane"></button></div>
-          <div id="pc_btns">
-            <button id="pc_mute" class="pc_round fa-solid fa-microphone" title="마이크"></button>
-            <button id="pc_hang" class="pc_round fa-solid fa-phone-slash" title="끊기"></button>
-          </div>
-        </div>
-      </div>
-    </div>`);
-
-    $('#pc_close').on('click', closePhone);
-    $('#pc_hang').on('click', hangup);
-    $('#pc_mute').on('click', function () {
-        muted = !muted;
-        $(this).toggleClass('active', muted).toggleClass('fa-microphone', !muted).toggleClass('fa-microphone-slash', muted);
-        if (muted) { setListen(false); setStatus('마이크 꺼짐 (텍스트 입력 가능)'); }
-        else if (!busy) { setListen(true); setStatus('듣는 중'); }
-    });
-    const sendText = () => { const v = $('#pc_text').val().trim(); if (v) { $('#pc_text').val(''); onUser(v); } };
-    $('#pc_send').on('click', sendText);
-    $('#pc_text').on('keydown', (e) => { if (e.key === 'Enter') sendText(); });
-}
-
-function openPhone() {
-    buildOverlay();
-    const list = $('#pc_list').empty();
-    const contacts = getContacts();
-    if (!contacts.length) list.append('<div class="pc_empty">연락처가 없습니다. 캐릭터 채팅을 열거나 확장 설정에서 NPC를 추가하세요.</div>');
-    contacts.forEach((ct) => {
-        const sub = ct.type === 'npc' ? 'NPC' : '캐릭터';
-        const warn = ct.hasVoice ? '' : ' · 목소리 미지정';
-        const item = $(`<div class="pc_contact"><div class="pc_thumb"></div><div class="pc_cinfo"><div class="pc_cname">${esc(ct.name)}</div><div class="pc_csub">${sub}${warn}</div></div><span class="fa-solid fa-phone pc_callicon"></span></div>`);
-        item.find('.pc_thumb').css('background-image', ct.img ? `url("${ct.img}")` : 'none').text(ct.img ? '' : ct.name.slice(0, 1));
-        item.on('click', () => startCall(ct));
-        list.append(item);
-    });
-    $('#pc_call').hide(); $('#pc_book').show();
-    $('#pc_overlay').css('display', 'flex');
-}
-
-function closePhone() {
-    if (inCall) { hangup(); return; }
-    $('#pc_overlay').hide();
-}
-
-/* ---------- settings UI ---------- */
-function voiceEditor(path, v) {
-    const prov = v?.provider || 'browser';
-    const field = prov === 'browser'
-        ? `<select class="text_pole" data-path="${path}.voice"><option value="">(기본 음성)</option>${(window.speechSynthesis?.getVoices() || []).map((x) => `<option>${esc(x.name)}</option>`).join('')}</select>`
-        : `<input type="text" class="text_pole" data-path="${path}.voice" placeholder="${prov === 'openai' ? 'voice 이름 (예: alloy)' : 'ElevenLabs voice ID'}">`;
-    return `<div class="pc_voice">
-      <select class="text_pole" data-path="${path}.provider" data-rerender="1">
-        <option value="browser">브라우저 TTS</option><option value="openai">OpenAI 호환 TTS</option><option value="elevenlabs">ElevenLabs</option>
-      </select>${field}
-      <button class="menu_button pc_test" data-vpath="${path}" title="목소리 테스트">▶</button></div>`;
-}
-
-function renderSettings() {
-    const root = $('#pc_settings');
-    if (!root.length) return;
-    const s = S(), c = ctx();
-    const profiles = c.extensionSettings.connectionManager?.profiles || [];
-    const chars = c.characters || [];
-
-    root.html(`
-    <h4>API</h4>
-    <label>통화에 쓸 API
-      <select class="text_pole" data-path="api.mode" data-rerender="1">
-        <option value="profile">연결 프로필 (Connection Manager)</option>
-        <option value="custom">직접 입력 (OpenAI 호환)</option>
-        <option value="main">현재 메인 API</option>
-      </select></label>
-    ${s.api.mode === 'profile' ? `<label>프로필
-      <select class="text_pole" data-path="api.profileId"><option value="">(선택)</option>${profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}</select></label>
-      <small>Extensions → Connection Manager에서 미리 저장해 둔 프로필을 고릅니다. 프로필이 없으면 먼저 만드세요.</small>` : ''}
-    ${s.api.mode === 'custom' ? `
-      <label>Base URL <input class="text_pole" type="text" data-path="api.url"></label>
-      <label>API Key <input class="text_pole" type="password" data-path="api.key"></label>
-      <label>모델 <input class="text_pole" type="text" data-path="api.model"></label>
-      <label>Temperature <input class="text_pole" type="number" step="0.1" data-path="api.temperature"></label>
-      <label class="checkbox_label"><input type="checkbox" data-path="api.cacheMarker"> 프롬프트 캐시 마커 추가 (OpenRouter 등으로 Claude/Gemini를 쓸 때)</label>
-      <small>브라우저에서 직접 호출하므로 CORS를 허용하는 서버(OpenAI, OpenRouter, 로컬 서버 등)여야 합니다.</small>` : ''}
-
-    <h4>음성</h4>
-    <label>음성 인식 언어 <input class="text_pole" type="text" data-path="stt.lang" placeholder="en-US"></label>
-    <label class="checkbox_label"><input type="checkbox" data-path="stt.bargeIn"> 말 끊기 (이어폰 권장, 스피커는 에코 위험)</label>
-    <details><summary>OpenAI 호환 TTS 서버</summary>
-      <label>Base URL <input class="text_pole" type="text" data-path="tts.openai.url"></label>
-      <label>API Key <input class="text_pole" type="password" data-path="tts.openai.key"></label>
-      <label>모델 <input class="text_pole" type="text" data-path="tts.openai.model"></label></details>
-    <details><summary>ElevenLabs</summary>
-      <label>API Key <input class="text_pole" type="password" data-path="tts.eleven.key"></label>
-      <label>모델 <input class="text_pole" type="text" data-path="tts.eleven.model"></label></details>
-
-    <h4>통화 옵션</h4>
-    <label>RP 컨텍스트
-      <select class="text_pole" data-path="contextMode">
-        <option value="full">전체 (RP와 동일: 카드·페르소나·로어북·채팅 전부)</option>
-        <option value="light">가벼운 모드 (토큰 절약, 로어북 제외)</option>
-      </select></label>
-    <small>아래 3개 숫자는 가벼운 모드에서만 적용됩니다.</small>
-    <label>참고할 최근 RP 메시지 수 <input class="text_pole" type="number" min="0" max="100" data-path="historyCount"></label>
-    <label>메시지당 최대 글자 수 <input class="text_pole" type="number" min="50" data-path="msgChars"></label>
-    <label>캐릭터/NPC 설정 최대 글자 수 <input class="text_pole" type="number" min="200" data-path="infoChars"></label>
-    <label>답변 최대 토큰 <input class="text_pole" type="number" min="30" data-path="replyTokens"></label>
-    <label class="checkbox_label"><input type="checkbox" data-path="writeToChat"> 통화 후 요약을 채팅에 남기기 (RP에 반영)</label>
-
-    <h4>캐릭터 목소리</h4>
-    <small>지정하지 않으면 브라우저 기본 음성이 쓰입니다.</small>
-    ${s.charVoices.map((cv, i) => `<div class="pc_card"><div class="pc_cardhead"><b>${esc(cv.name)}</b><button class="menu_button pc_del" data-kind="charVoices" data-i="${i}">삭제</button></div>${voiceEditor(`charVoices.${i}.voice`, cv.voice)}</div>`).join('')}
-    <div class="pc_addrow"><select id="pc_charpick" class="text_pole">${chars.map((ch) => `<option value="${esc(ch.avatar)}">${esc(ch.name)}</option>`).join('')}</select>
-      <button id="pc_addchar" class="menu_button">추가</button></div>
-
-    <h4>NPC 연락처</h4>
-    ${s.npcs.map((n, i) => `<div class="pc_card"><div class="pc_cardhead"><b>${esc(n.name || '새 NPC')}</b><button class="menu_button pc_del" data-kind="npcs" data-i="${i}">삭제</button></div>
-      <label>이름 <input class="text_pole" type="text" data-path="npcs.${i}.name" data-rerender="1"></label>
-      <label>전화번호부에 표시 <select class="text_pole" data-path="npcs.${i}.owner"><option value="">모든 채팅</option>${chars.map((ch) => `<option value="${esc(ch.avatar)}">${esc(ch.name)} 채팅에서만</option>`).join('')}</select></label>
-      <label>설정 (성격, 말투, 사용자와의 관계)<textarea class="text_pole" rows="4" data-path="npcs.${i}.description"></textarea></label>
-      ${voiceEditor(`npcs.${i}.voice`, n.voice)}</div>`).join('')}
-    <button id="pc_addnpc" class="menu_button">+ NPC 추가</button>
-
-    <h4>통화 기록</h4>
-    ${s.logs.length ? s.logs.slice().reverse().map((l) => `<div class="pc_card"><div class="pc_cardhead"><b>${esc(l.contactName)}</b><small>${esc(new Date(l.start).toLocaleString())} · ${l.minutes}분</small></div><div class="pc_logsum">${esc(l.summary)}</div><button class="menu_button pc_dellog" data-id="${l.id}">삭제</button></div>`).join('') : '<small>아직 통화 기록이 없습니다.</small>'}
-    `);
-
-    // bind values
-    root.find('[data-path]').each(function () {
-        const el = $(this), v = getPath(s, el.attr('data-path'));
-        if (el.is(':checkbox')) el.prop('checked', !!v); else el.val(v ?? '');
-    });
-    root.find('[data-path]').on('change', function () {
-        const el = $(this);
-        const val = el.is(':checkbox') ? el.prop('checked') : el.attr('type') === 'number' ? Number(el.val()) : el.val();
-        setPath(s, el.attr('data-path'), val);
-        save();
-        if (el.attr('data-rerender')) renderSettings();
-    });
-
-    root.find('.pc_test').on('click', async function () {
-        try { await speak('안녕하세요, 목소리 테스트입니다.', getPath(S(), $(this).attr('data-vpath'))); }
-        catch (e) { toastr.error(String(e.message || e)); }
-    });
-    root.find('.pc_del').on('click', function () { S()[$(this).data('kind')].splice(Number($(this).data('i')), 1); save(); renderSettings(); });
-    root.find('.pc_dellog').on('click', function () { const id = $(this).attr('data-id'); s.logs = s.logs.filter((l) => l.id !== id); save(); renderSettings(); });
-    $('#pc_addnpc').on('click', () => { const cur = !c.groupId && c.characterId !== undefined ? c.characters[c.characterId]?.avatar || '' : '';
-        s.npcs.push({ id: uid(), name: '', description: '', owner: cur, voice: newVoice() }); save(); renderSettings(); });
-    $('#pc_addchar').on('click', () => {
-        const av = $('#pc_charpick').val(), ch = chars.find((x) => x.avatar === av);
-        if (!ch || s.charVoices.some((x) => x.avatar === av)) return;
-        s.charVoices.push({ avatar: av, name: ch.name, voice: newVoice() }); save(); renderSettings();
-    });
-}
-
-/* ---------- init ---------- */
-jQuery(() => {
-    S();
-    $('#leftSendForm').append('<div id="pc_btn" class="fa-solid fa-phone interactable" title="전화" tabindex="0"></div>');
-    $('#pc_btn').on('click', openPhone);
-    $('#extensionsMenu').append('<div id="pc_menu" class="list-group-item flex-container flexGap5 interactable" tabindex="0"><div class="fa-solid fa-phone extensionsMenuExtensionButton"></div>전화</div>');
-    $('#pc_menu').on('click', openPhone);
-
-    $('#extensions_settings2').append(`
-      <div class="inline-drawer">
-        <div class="inline-drawer-toggle inline-drawer-header"><b>📞 전화</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
-        <div class="inline-drawer-content" id="pc_settings"></div>
-      </div>`);
-    renderSettings();
-    if (window.speechSynthesis) speechSynthesis.onvoiceschanged = () => renderSettings();
-    ctx().eventSource.on(ctx().eventTypes.CHAT_CHANGED, () => { if (!inCall) $('#pc_overlay').hide(); });
+jQuery(()=>{
+ S();$('#leftSendForm').append('<div id="pc_btn" class="fa-solid fa-phone interactable" title="전화" tabindex="0"></div>');$('#pc_btn').on('click',openPhone);
+ $('#extensionsMenu').append('<div id="pc_menu" class="list-group-item flex-container flexGap5 interactable" tabindex="0"><div class="fa-solid fa-phone extensionsMenuExtensionButton"></div>전화</div>');$('#pc_menu').on('click',openPhone);
+ $('#extensions_settings2').append('<div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><b>📞 Phone Call Beta</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div><div class="inline-drawer-content" id="pc_settings"></div></div>');
+ renderSettings();ctx().eventSource.on(ctx().eventTypes.CHAT_CHANGED,()=>{if(!inCall)$('#pc_overlay').hide();});
 });
