@@ -159,3 +159,6 @@
     border-radius: 12px; padding: 12px 14px; font-size: .95rem; word-break: break-word;
 }
 .pc_connecting .pc_round { margin-top: 30px; width: 68px; height: 68px; font-size: 1.4rem; }
+
+#pc_overlay button, #pc_overlay .pc_row { touch-action: manipulation; pointer-events: auto; }
+#pc_overlay .pc_call, #pc_overlay .pc_edit { position: relative; z-index: 2; flex-shrink: 0; }

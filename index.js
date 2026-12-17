@@ -85,10 +85,26 @@ function overlay(html) {
         el.id = 'pc_overlay';
         document.body.appendChild(el);
     }
+    el.onclick = null;
+    el.onchange = null;
     el.innerHTML = html;
     return el;
 }
 const closeOverlay = () => document.getElementById('pc_overlay')?.remove();
+
+function safeStart(c) {
+    try {
+        console.log('[phone] startCall', c);
+        toastr.info(`${c?.name || ''}에게 전화를 겁니다…`);
+        startCall(c).catch(e => {
+            console.error('[phone] startCall 오류', e);
+            toastr.error('전화 오류: ' + (e?.message || e));
+        });
+    } catch (e) {
+        console.error('[phone] startCall 동기 오류', e);
+        toastr.error('전화 오류: ' + (e?.message || e));
+    }
+}
 
 function openBook() {
     const ctx = getContext();
@@ -101,8 +117,8 @@ function openBook() {
                 <div class="pc_name">${esc(c.name)}</div>
                 <input class="pc_voice" placeholder="Voice ID (비우면 기본값)" value="${esc(c.voiceId || '')}" autocomplete="off">
             </div>
-            <button class="pc_icon pc_edit" title="편집"><i class="fa-solid fa-pen"></i></button>
-            <button class="pc_call" title="전화"><i class="fa-solid fa-phone"></i></button>
+            <button type="button" class="pc_icon pc_edit" title="편집"><i class="fa-solid fa-pen"></i></button>
+            <button type="button" class="pc_call" title="전화"><i class="fa-solid fa-phone"></i></button>
         </div>`).join('');
     const el = overlay(`
         <div class="pc_screen">
@@ -115,20 +131,28 @@ function openBook() {
         </div>`);
     el.querySelector('#pc_close').onclick = closeOverlay;
     el.querySelector('#pc_add').onclick = () => openEditor(null);
-    el.querySelectorAll('.pc_row').forEach(row => {
+    el.onclick = ev => {
+        const row = ev.target.closest('.pc_row');
+        if (!row) return;
         const c = list.find(x => x.id === row.dataset.id);
-        row.querySelector('.pc_edit').onclick = () => openEditor(c);
-        row.querySelector('.pc_voice').onchange = async e => {
-            const v = e.target.value.trim();
-            const b = getBook();
-            if (c.auto) b.overrides[c.id] = { ...(b.overrides[c.id] || {}), voiceId: v };
-            else { const m = b.contacts.find(x => x.id === c.id); if (m) m.voiceId = v; }
-            c.voiceId = v;
-            await saveBook();
-            toastr.success('Voice ID 저장됨');
-        };
-        row.querySelector('.pc_call').onclick = () => startCall(c);
-    });
+        if (!c) return;
+        if (ev.target.closest('.pc_call')) { ev.preventDefault(); safeStart(c); }
+        else if (ev.target.closest('.pc_edit')) { ev.preventDefault(); openEditor(c); }
+    };
+    el.onchange = async ev => {
+        const inp = ev.target.closest('.pc_voice');
+        if (!inp) return;
+        const row = inp.closest('.pc_row');
+        const c = list.find(x => x.id === row?.dataset.id);
+        if (!c) return;
+        const v = inp.value.trim();
+        const b = getBook();
+        if (c.auto) b.overrides[c.id] = { ...(b.overrides[c.id] || {}), voiceId: v };
+        else { const m = b.contacts.find(x => x.id === c.id); if (m) m.voiceId = v; }
+        c.voiceId = v;
+        await saveBook();
+        toastr.success('Voice ID 저장됨');
+    };
 }
 
 function openEditor(c) {
