@@ -113,3 +113,41 @@
 
 /* 설정 패널 */
 .pc_settings label { display: block; margin-top: 8px; font-size: .85rem; opacity: .85; }
+
+.pc_callhead .pc_cc { margin-left: 4px; }
+.pc_typing { min-width: 56px; }
+
+/* ---- 불투명 배경 강제 (테마/다른 확장 CSS에 덮이지 않게) ---- */
+#pc_overlay {
+    background: #fdf3f6 !important;
+    opacity: 1 !important;
+    backdrop-filter: none !important;
+    z-index: 2147483000 !important;
+    overflow: hidden;
+}
+#pc_overlay .pc_screen {
+    background: #fdf3f6 !important;
+    opacity: 1 !important;
+    position: relative;
+}
+#pc_overlay .pc_title { color: #3a2c32 !important; text-shadow: none !important; }
+#pc_overlay .pc_name, #pc_overlay .pc_cname { color: #3a2c32 !important; }
+#pc_overlay .pc_row { background: #fff !important; border-radius: 16px; margin-bottom: 10px; padding: 10px 12px; border: 1px solid #f0dce3; box-shadow: 0 1px 4px rgba(0,0,0,.05); }
+#pc_overlay .pc_pill, #pc_overlay .pc_circle { background: #fff !important; color: #3a2c32 !important; }
+#pc_overlay .pc_pill.solid { background: #c4577f !important; color: #fff !important; }
+#pc_overlay .pc_pill.danger { background: #e04a4a !important; color: #fff !important; }
+
+.pc_info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.pc_info .pc_name { flex: none; }
+.pc_voice {
+    width: 100%; background: #faf1f4 !important; border: 1px solid #e3d2d9 !important; border-radius: 8px;
+    padding: 5px 8px; font-size: .78rem; color: #6b5560 !important; outline: none; box-shadow: none !important;
+}
+
+/* ---- 확장 설정: 전화번호부 열기 버튼 ---- */
+.pc_settings .pc_open_wrap { margin-top: 10px; display: block; width: 100%; }
+.pc_settings .pc_open_btn {
+    display: flex !important; width: 100% !important; box-sizing: border-box;
+    justify-content: center; align-items: center;
+    white-space: nowrap !important; writing-mode: horizontal-tb !important; text-align: center;
+}

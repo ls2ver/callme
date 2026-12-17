@@ -16,7 +16,9 @@ const DEFAULTS = {
     elevenKey: '',
     elevenModel: 'eleven_flash_v2_5',
     defaultVoice: '',
-    maxTokens: 300,
+    maxTokens: 200,
+    bargeIn: true,          // 상대가 말하는 중에 내가 말하면 끊기
+    commitMs: 700,          // 말이 멈춘 뒤 확정까지 대기(ms). 작을수록 빠름
 };
 
 /* ---------------- 유틸 ---------------- */
@@ -95,7 +97,10 @@ function openBook() {
     const rows = list.map(c => `
         <div class="pc_row" data-id="${esc(c.id)}">
             <img class="pc_av" src="${esc(c.photo || '')}" onerror="this.style.visibility='hidden'">
-            <div class="pc_name">${esc(c.name)}</div>
+            <div class="pc_info">
+                <div class="pc_name">${esc(c.name)}</div>
+                <input class="pc_voice" placeholder="Voice ID (비우면 기본값)" value="${esc(c.voiceId || '')}" autocomplete="off">
+            </div>
             <button class="pc_icon pc_edit" title="편집"><i class="fa-solid fa-pen"></i></button>
             <button class="pc_call" title="전화"><i class="fa-solid fa-phone"></i></button>
         </div>`).join('');
@@ -113,6 +118,15 @@ function openBook() {
     el.querySelectorAll('.pc_row').forEach(row => {
         const c = list.find(x => x.id === row.dataset.id);
         row.querySelector('.pc_edit').onclick = () => openEditor(c);
+        row.querySelector('.pc_voice').onchange = async e => {
+            const v = e.target.value.trim();
+            const b = getBook();
+            if (c.auto) b.overrides[c.id] = { ...(b.overrides[c.id] || {}), voiceId: v };
+            else { const m = b.contacts.find(x => x.id === c.id); if (m) m.voiceId = v; }
+            c.voiceId = v;
+            await saveBook();
+            toastr.success('Voice ID 저장됨');
+        };
         row.querySelector('.pc_call').onclick = () => startCall(c);
     });
 }
@@ -198,7 +212,7 @@ function resizeImage(file, size) {
     });
 }
 
-/* ---------------- LLM ---------------- */
+/* ---------------- LLM (일반 / 스트리밍) ---------------- */
 
 async function llm(messages, maxTokens) {
     const ctx = getContext();
@@ -221,6 +235,40 @@ async function llm(messages, maxTokens) {
     return String(out || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 }
 
+// 가능하면 스트리밍으로 받고, 안 되면 일반 호출로 대체. onText(누적텍스트)를 계속 호출.
+async function streamLLM(messages, maxTokens, signal, onText) {
+    const ctx = getContext();
+    const s = S();
+    if (s.profileId && ctx.ConnectionManagerRequestService) {
+        try {
+            const res = await ctx.ConnectionManagerRequestService.sendRequest(
+                s.profileId, messages, maxTokens,
+                { stream: true, signal, extractData: true, includePreset: true, includeInstruct: true, instructSettings: {} },
+            );
+            const it = typeof res === 'function' ? res() : res;
+            if (it && typeof it[Symbol.asyncIterator] === 'function') {
+                let acc = '';
+                for await (const chunk of it) {
+                    if (signal.aborted) break;
+                    const t = typeof chunk === 'string' ? chunk : (chunk?.text ?? '');
+                    acc = (acc && t.length >= acc.length && t.startsWith(acc)) ? t : (acc + t);
+                    onText(acc);
+                }
+                return acc;
+            }
+            const out = typeof res === 'string' ? res : (res?.content ?? '');
+            onText(out);
+            return out;
+        } catch (e) {
+            if (signal.aborted) throw e;
+            console.warn('[phone] 스트리밍 실패, 일반 호출로 전환', e);
+        }
+    }
+    const out = await llm(messages, maxTokens);
+    if (!signal.aborted) onText(out);
+    return out;
+}
+
 function cleanSpoken(t) {
     return String(t || '')
         .replace(/\*[^*]*\*/g, '')
@@ -229,11 +277,38 @@ function cleanSpoken(t) {
         .trim();
 }
 
+function displayText(t) {
+    return String(t || '').replace(/\*[^*]*\*/g, '').replace(/\*[^*]*$/, '').replace(/\s+/g, ' ').trim();
+}
+
 function parseReply(raw) {
-    const say = raw.match(/<say>([\s\S]*?)<\/say>/i);
-    const tr = raw.match(/<tr>([\s\S]*?)<\/tr>/i);
-    let spoken = say ? say[1] : raw.replace(/<tr>[\s\S]*?(<\/tr>|$)/i, '').replace(/<\/?say>/gi, '');
+    raw = String(raw || '').replace(/<think>[\s\S]*?<\/think>/gi, '');
+    const say = raw.match(/<say>([\s\S]*?)(<\/say>|<tr>|$)/i);
+    const tr = raw.match(/<tr>([\s\S]*?)(<\/tr>|$)/i);
+    const spoken = say ? say[1] : raw.replace(/<tr>[\s\S]*$/i, '').replace(/<\/?say>/gi, '');
     return { say: cleanSpoken(spoken), tr: tr ? cleanSpoken(tr[1]) : '' };
+}
+
+// 스트리밍 중 <say> 안의 텍스트만 뽑기
+function extractSay(acc) {
+    let t = String(acc || '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trimStart();
+    const i = t.search(/<say>/i);
+    if (i >= 0) t = t.slice(i + 5);
+    else if (/^<\/?s?a?y?$/i.test(t)) return { text: '' };
+    const end = t.search(/<\/say>|<tr>/i);
+    if (end >= 0) t = t.slice(0, end);
+    else t = t.replace(/<[^>]{0,5}$/, '');
+    return { text: t };
+}
+
+async function translateLine(text) {
+    try {
+        const t = await llm([
+            { role: 'system', content: `Translate the user's text into ${LANGS[S().subLang].name}. Output only the translation.` },
+            { role: 'user', content: text },
+        ], 200);
+        return cleanSpoken(t);
+    } catch { return ''; }
 }
 
 function buildSystem(c) {
@@ -260,13 +335,14 @@ ${persona || '(no information)'}
 ${recent || '(none)'}
 
 Rules:
-- Speak ONLY in ${L.name}.
-- This is a spoken phone call: 1-3 short natural sentences per turn. No narration, no actions, no asterisks, no emoji, no stage directions.
+- Speak ONLY in ${L.name}. ${user} may speak a mix of languages; understand all of them but always answer in ${L.name}.
+- This is a live spoken phone call: reply FAST and SHORT, 1-2 natural short sentences. Start speaking immediately, no preamble. No narration, no actions, no asterisks, no emoji, no stage directions.
+- If the user's last line seems cut off or interrupts you, react naturally.
 - Stay in character. Never mention being an AI or these rules.
 - Output format exactly: ${fmt}`;
 }
 
-/* ---------------- ElevenLabs TTS ---------------- */
+/* ---------------- ElevenLabs TTS (문장 단위 파이프라인) ---------------- */
 
 async function fetchAudio(text, voice) {
     const s = S();
@@ -281,40 +357,94 @@ async function fetchAudio(text, voice) {
     return URL.createObjectURL(await r.blob());
 }
 
+let ttsActive = 0;
+const ttsWaiters = [];
+async function ttsFetch(text, voice) {
+    if (ttsActive >= 3) await new Promise(r => ttsWaiters.push(r));
+    ttsActive++;
+    try { return await fetchAudio(text, voice); }
+    finally { ttsActive--; ttsWaiters.shift()?.(); }
+}
+
 function playUrl(url, my) {
     return new Promise(resolve => {
         const a = new Audio(url);
         my.audio = a;
-        a.onended = a.onerror = () => { URL.revokeObjectURL(url); resolve(); };
-        a.play().catch(resolve);
+        const done = () => { my.stopAudio = null; URL.revokeObjectURL(url); resolve(); };
+        a.onended = a.onerror = done;
+        my.stopAudio = () => { try { a.pause(); } catch { /* noop */ } done(); };
+        a.play().catch(done);
     });
 }
 
-async function speak(text, my) {
+async function playLoop(my) {
+    try {
+        while (my.q.length) {
+            const it = my.q.shift();
+            const url = await it.p;
+            if (!url) continue;
+            if (call !== my || it.g !== my.gen) { URL.revokeObjectURL(url); continue; }
+            await playUrl(url, my);
+        }
+    } finally {
+        my.player = null;
+    }
+}
+
+function enqueueSpeech(my, raw) {
+    const text = cleanSpoken(raw);
+    if (!text || !/[\p{L}\p{N}]/u.test(text)) return;
     const s = S();
     const voice = my.contact.voiceId || s.defaultVoice;
-    if (!s.elevenKey) { toastr.info('ElevenLabs API 키가 없어 음성이 꺼져 있어요.'); return; }
-    if (!voice) { toastr.info(`TTS voice for ${my.contact.name} is disabled.`); return; }
-    const parts = (text.match(/[^.!?。！？…]+[.!?。！？…]*/g) || [text]).map(x => x.trim()).filter(Boolean);
-    try {
-        let next = fetchAudio(parts[0], voice);
-        for (let i = 0; i < parts.length; i++) {
-            const url = await next;
-            if (call !== my) return;
-            if (i + 1 < parts.length) next = fetchAudio(parts[i + 1], voice);
-            await playUrl(url, my);
-            if (call !== my) return;
-        }
-    } catch (e) {
-        console.error(e);
-        toastr.error('TTS 오류: ' + e.message);
+    if (!s.elevenKey) {
+        if (!my.warned) { my.warned = true; toastr.info('ElevenLabs API 키가 없어 음성이 꺼져 있어요.'); }
+        return;
     }
+    if (!voice) {
+        if (!my.warned) { my.warned = true; toastr.info(`TTS voice for ${my.contact.name} is disabled.`); }
+        return;
+    }
+    const p = ttsFetch(text, voice).catch(e => {
+        if (!my.ttsErr) { my.ttsErr = true; toastr.error('TTS 오류: ' + e.message); }
+        return null;
+    });
+    my.q.push({ p, g: my.gen });
+    if (!my.player) my.player = playLoop(my);
+}
+
+// 스트리밍 텍스트에서 말할 수 있는 조각(문장)을 떼어냄. 첫 조각은 쉼표에서도 끊어 빨리 시작.
+function takeChunks(my, final) {
+    const T = /[.!?。！？…\n]/;
+    const C = /[,，、]/;
+    const b = my.buf;
+    const out = [];
+    let s = 0;
+    for (let i = 0; i < b.length; i++) {
+        const ch = b[i];
+        let cut = false;
+        if (T.test(ch)) {
+            while (i + 1 < b.length && T.test(b[i + 1])) i++;
+            cut = !(i + 1 < b.length && /\d/.test(b[i + 1]));
+        } else if (my.firstChunk && C.test(ch) && i - s + 1 >= 10) {
+            cut = true;
+        }
+        if (cut) {
+            const piece = b.slice(s, i + 1).trim();
+            if (piece) { out.push(piece); my.firstChunk = false; }
+            s = i + 1;
+        }
+    }
+    my.buf = b.slice(s);
+    if (final && my.buf.trim()) { out.push(my.buf.trim()); my.buf = ''; }
+    return out;
 }
 
 /* ---------------- 통화 ---------------- */
 
 let call = null;
 let rec = null;
+let commitTimer = null;
+let lastCommit = { t: '', at: 0 };
 
 function connectingScreen(c) {
     overlay(`
@@ -326,26 +456,19 @@ function connectingScreen(c) {
 }
 
 async function startCall(c) {
-    const my = call = { contact: c, history: [], busy: false, micOn: false, pending: [], audio: null, startedAt: null, timer: null };
+    const my = call = {
+        contact: c, history: [], busy: false, micOn: false, micTried: false, rendered: false,
+        audio: null, stopAudio: null, q: [], player: null, gen: 0, ac: null,
+        buf: '', firstChunk: true, partial: '', pushed: true, warned: false, ttsErr: false,
+        startedAt: null, timer: null,
+    };
     connectingScreen(c);
-    try {
-        my.history.push({ role: 'user', content: '(The phone call connects. Answer the phone.)' });
-        const raw = await llm([{ role: 'system', content: buildSystem(c) }, ...my.history], S().maxTokens);
-        if (call !== my) return;
-        const r = await finishParse(raw);
-        my.history.push({ role: 'assistant', content: fmtHistory(r) });
-        renderCall(my);
-        addBubble('char', r.say, r.tr);
-        my.busy = true;
-        await speak(r.say, my);
-        my.busy = false;
-        if (call !== my) return;
-        toggleMic(true);
-        flushPending(my);
-    } catch (e) {
-        console.error(e);
-        toastr.error('연결 실패: ' + e.message);
-        if (call === my) { call = null; openBook(); }
+    my.history.push({ role: 'user', content: '(The phone call connects. Answer the phone.)' });
+    await turn(my, null);
+    if (call === my && !my.rendered) {
+        call = null;
+        toastr.error('연결 실패');
+        openBook();
     }
 }
 
@@ -353,18 +476,17 @@ function fmtHistory(r) {
     return needSub() && r.tr ? `<say>${r.say}</say><tr>${r.tr}</tr>` : `<say>${r.say}</say>`;
 }
 
-async function finishParse(raw) {
-    const r = parseReply(raw);
-    if (needSub() && !r.tr && r.say) {
-        try {
-            const t = await llm([
-                { role: 'system', content: `Translate the user's text into ${LANGS[S().subLang].name}. Output only the translation.` },
-                { role: 'user', content: r.say },
-            ], 200);
-            r.tr = cleanSpoken(t);
-        } catch { /* 자막 실패는 무시 */ }
-    }
-    return r;
+function pushUser(my, t) {
+    const l = my.history[my.history.length - 1];
+    if (l && l.role === 'user') l.content += ' ' + t;
+    else my.history.push({ role: 'user', content: t });
+}
+
+function ensureCall(my) {
+    if (my.rendered) return;
+    my.rendered = true;
+    renderCall(my);
+    if (S().bargeIn) { my.micTried = true; toggleMic(true); }
 }
 
 function renderCall(my) {
@@ -374,7 +496,8 @@ function renderCall(my) {
             <div class="pc_callhead">
                 <img class="pc_av" src="${esc(c.photo || '')}" onerror="this.style.visibility='hidden'">
                 <div class="pc_headtxt"><div class="pc_cname">${esc(c.name)}</div><div id="pc_time" class="pc_time">00:00</div></div>
-                <button id="pc_cc" class="pc_cc ${needSub() ? 'on' : ''}">CC</button>
+                <button id="pc_lang" class="pc_cc on" title="내 음성 인식 언어">${S().micLang.toUpperCase()}</button>
+                <button id="pc_cc" class="pc_cc ${needSub() ? 'on' : ''}" title="자막">CC</button>
             </div>
             <div class="pc_log ${needSub() ? '' : 'pc_nosub'}" id="pc_log"></div>
             <div class="pc_inputrow">
@@ -398,6 +521,14 @@ function renderCall(my) {
         e.currentTarget.classList.toggle('on');
         el.querySelector('#pc_log').classList.toggle('pc_nosub');
     };
+    el.querySelector('#pc_lang').onclick = e => {
+        const order = ['ko', 'en', 'ja'];
+        const s = S();
+        s.micLang = order[(order.indexOf(s.micLang) + 1) % order.length];
+        saveS();
+        e.currentTarget.textContent = s.micLang.toUpperCase();
+        if (rec) { pauseMic(); startRec(); }
+    };
     const send = () => {
         const i = el.querySelector('#pc_text');
         const t = i.value.trim();
@@ -411,12 +542,27 @@ function renderCall(my) {
 
 function addBubble(who, text, tr) {
     const log = document.getElementById('pc_log');
-    if (!log) return;
+    if (!log) return null;
     const b = document.createElement('div');
     b.className = 'pc_b ' + (who === 'user' ? 'pc_user' : 'pc_charb');
-    b.innerHTML = `<div class="pc_orig">${esc(text)}</div>` + (who === 'char' && tr ? `<div class="pc_tr">${esc(tr)}</div>` : '');
+    b.innerHTML = `<div class="pc_orig"></div>`;
+    b.querySelector('.pc_orig').textContent = text;
     log.appendChild(b);
+    if (who === 'char' && tr) updateBubble(b, text, tr);
     log.scrollTop = log.scrollHeight;
+    return b;
+}
+
+function updateBubble(b, text, tr) {
+    if (!b) return;
+    b.querySelector('.pc_orig').textContent = text;
+    if (tr !== undefined && tr) {
+        let t = b.querySelector('.pc_tr');
+        if (!t) { t = document.createElement('div'); t.className = 'pc_tr'; b.appendChild(t); }
+        t.textContent = tr;
+    }
+    const log = document.getElementById('pc_log');
+    if (log) log.scrollTop = log.scrollHeight;
 }
 
 function typing(on) {
@@ -432,57 +578,126 @@ function typing(on) {
     }
 }
 
+// 진행 중인 응답/음성을 즉시 중단 (말 끊기)
+function interrupt(my) {
+    if (!my) return;
+    if (my.busy && !my.pushed && my.partial) {
+        my.history.push({ role: 'assistant', content: `<say>${my.partial}</say>` });
+        my.pushed = true;
+    }
+    my.gen++;
+    try { my.ac?.abort(); } catch { /* noop */ }
+    my.ac = null;
+    my.q.length = 0;
+    my.buf = '';
+    my.stopAudio?.();
+    my.busy = false;
+    typing(false);
+}
+
 function userSay(text) {
     if (!call) return;
-    if (call.busy) { call.pending.push(text); addBubble('user', text); return; }
-    turn(call, text, true);
+    interrupt(call);
+    turn(call, text);
 }
 
-function flushPending(my) {
-    if (call !== my || !my.pending.length) return;
-    const t = my.pending.splice(0).join(' ');
-    my.history.push({ role: 'user', content: t });
-    turn(my, null, false);
-}
-
-async function turn(my, text, showBubble) {
+async function turn(my, text) {
+    my.gen++;
+    const g = my.gen;
+    const ac = new AbortController();
+    my.ac = ac;
     my.busy = true;
-    pauseMic();
-    if (text) {
-        if (showBubble) addBubble('user', text);
-        my.history.push({ role: 'user', content: text });
-    }
-    typing(true);
+    my.pushed = false;
+    my.partial = '';
+    my.buf = '';
+    my.firstChunk = true;
+    my.ttsErr = false;
+    const alive = () => call === my && my.gen === g;
+
+    if (text) { addBubble('user', text); pushUser(my, text); }
+    if (!S().bargeIn) pauseMic();
+    if (my.rendered) typing(true);
+
+    let bubble = null;
+    let consumed = 0;
     try {
-        const raw = await llm([{ role: 'system', content: buildSystem(my.contact) }, ...my.history], S().maxTokens);
-        if (call !== my) return;
-        const r = await finishParse(raw);
-        if (call !== my) return;
+        const raw = await streamLLM(
+            [{ role: 'system', content: buildSystem(my.contact) }, ...my.history],
+            S().maxTokens, ac.signal,
+            acc => {
+                if (!alive()) return;
+                const say = extractSay(acc).text;
+                const shown = displayText(say);
+                my.partial = shown;
+                if (shown) {
+                    ensureCall(my);
+                    typing(false);
+                    if (!bubble) bubble = addBubble('char', shown);
+                    else updateBubble(bubble, shown);
+                }
+                const fresh = say.slice(consumed);
+                consumed = say.length;
+                if (fresh) {
+                    my.buf += fresh;
+                    for (const ch of takeChunks(my, false)) enqueueSpeech(my, ch);
+                }
+            },
+        );
+        if (!alive()) return;
+
+        // 남은 텍스트 마무리
+        const finalSay = extractSay(raw).text;
+        my.buf += finalSay.slice(consumed);
+        for (const ch of takeChunks(my, true)) enqueueSpeech(my, ch);
+
+        const r = parseReply(raw);
+        if (!r.say) throw new Error('응답이 비어 있어요.');
+        ensureCall(my);
         typing(false);
+        if (bubble) updateBubble(bubble, r.say, r.tr);
+        else bubble = addBubble('char', r.say, r.tr);
         my.history.push({ role: 'assistant', content: fmtHistory(r) });
-        addBubble('char', r.say, r.tr);
-        await speak(r.say, my);
+        my.pushed = true;
+
+        if (needSub() && !r.tr) {
+            translateLine(r.say).then(t => { if (t) updateBubble(bubble, r.say, t); });
+        }
+        while (my.player && alive()) await my.player;
     } catch (e) {
-        console.error(e);
-        typing(false);
-        toastr.error('응답 실패: ' + e.message);
+        if (!alive()) return;
+        if (!ac.signal.aborted) {
+            console.error(e);
+            toastr.error('응답 실패: ' + e.message);
+        }
     }
-    if (call !== my) return;
+    if (!alive()) return;
+    typing(false);
     my.busy = false;
-    if (my.pending.length) { flushPending(my); return; }
-    if (my.micOn) startRec();
+    my.ac = null;
+    if (!my.micTried && my.rendered) { my.micTried = true; toggleMic(true); }
+    else if (my.micOn && !rec) startRec();
+}
+
+function endCall() {
+    const my = call;
+    if (!my) return;
+    clearInterval(my.timer);
+    clearTimeout(commitTimer);
+    my.gen++;
+    try { my.ac?.abort(); } catch { /* noop */ }
+    my.q.length = 0;
+    my.stopAudio?.();
+    pauseMic();
+    call = null;
 }
 
 function hangUp() {
     if (!call) return closeOverlay();
-    clearInterval(call.timer);
-    try { call.audio?.pause(); } catch { /* noop */ }
-    pauseMic();
-    call = null;
+    endCall();
     openBook();
 }
 
-/* ---------------- 마이크 ---------------- */
+/* ---------------- 마이크 (실시간 인식 + 빠른 확정 + 말 끊기) ---------------- */
 
 function setMicUi(on) {
     const b = document.getElementById('pc_mic');
@@ -502,12 +717,22 @@ function toggleMic(on) {
         }
         call.micOn = true;
         setMicUi(true);
-        if (!call.busy) startRec();
+        if (!call.busy || S().bargeIn) startRec();
     } else {
         call.micOn = false;
         setMicUi(false);
+        clearTimeout(commitTimer);
         pauseMic();
     }
+}
+
+function commitSpeech(txt) {
+    clearTimeout(commitTimer);
+    const now = Date.now();
+    if (txt === lastCommit.t && now - lastCommit.at < 1500) return;
+    lastCommit = { t: txt, at: now };
+    if (rec) { try { rec.abort(); } catch { /* noop */ } } // onend에서 새 세션으로 재시작
+    userSay(txt);
 }
 
 function startRec() {
@@ -517,14 +742,19 @@ function startRec() {
     const r = new SR();
     r.lang = LANGS[S().micLang].sr;
     r.continuous = true;
-    r.interimResults = false;
+    r.interimResults = true;
     r.onresult = e => {
-        for (let i = e.resultIndex; i < e.results.length; i++) {
-            if (e.results[i].isFinal) {
-                const t = e.results[i][0].transcript.trim();
-                if (t) userSay(t);
-            }
-        }
+        if (!call) return;
+        let txt = '';
+        for (let i = 0; i < e.results.length; i++) txt += e.results[i][0].transcript;
+        txt = txt.trim();
+        if (!txt) return;
+        // 상대가 말하는 중에 내가 말하기 시작하면 즉시 끊기
+        if (call.busy && S().bargeIn && txt.length >= 2) interrupt(call);
+        clearTimeout(commitTimer);
+        const last = e.results[e.results.length - 1];
+        if (last.isFinal) commitSpeech(txt);
+        else commitTimer = setTimeout(() => commitSpeech(txt), S().commitMs);
     };
     r.onerror = e => {
         if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
@@ -534,8 +764,8 @@ function startRec() {
         }
     };
     r.onend = () => {
-        rec = null;
-        if (call && call.micOn && !call.busy) setTimeout(startRec, 200);
+        if (rec === r) rec = null;
+        if (call && call.micOn && (!call.busy || S().bargeIn)) setTimeout(startRec, 150);
     };
     rec = r;
     try { r.start(); } catch { rec = null; }
@@ -571,14 +801,17 @@ function mountSettings() {
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
-                <label>API 프로필</label>
+                <label>API 프로필 (통화용으로 빠른 모델 추천)</label>
                 <select id="pc_s_profile" class="text_pole">${profileOptions()}</select>
                 <label>캐릭터가 말하는 언어</label>
                 <select id="pc_s_call" class="text_pole">${langOptions(false)}</select>
-                <label>내 음성 인식 언어</label>
+                <label>내 음성 인식 언어 (통화 중 KO/EN/JA 버튼으로도 변경)</label>
                 <select id="pc_s_mic" class="text_pole">${langOptions(false)}</select>
                 <label>자막(번역) 언어</label>
                 <select id="pc_s_sub" class="text_pole">${langOptions(true)}</select>
+                <label class="checkbox_label"><input type="checkbox" id="pc_s_barge"><span>말 끊기 (상대가 말하는 중에 말하면 바로 멈춤, 이어폰 권장)</span></label>
+                <label>말 끝 판단 대기 (ms, 작을수록 빠르지만 말이 끊길 수 있음)</label>
+                <input id="pc_s_commit" class="text_pole" type="number" min="200" max="2000" step="50">
                 <label>ElevenLabs API 키</label>
                 <input id="pc_s_key" class="text_pole" type="password" autocomplete="off">
                 <label>ElevenLabs 모델</label>
@@ -591,7 +824,7 @@ function mountSettings() {
                 <input id="pc_s_voice" class="text_pole" placeholder="연락처에 Voice ID가 없을 때 사용">
                 <label>응답 최대 토큰</label>
                 <input id="pc_s_tokens" class="text_pole" type="number" min="50" max="1000">
-                <div class="menu_button" id="pc_s_open" style="margin-top:8px">전화번호부 열기</div>
+                <div class="pc_open_wrap"><div class="menu_button pc_open_btn" id="pc_s_open">📞 전화번호부 열기</div></div>
             </div>
         </div>
     </div>`;
@@ -600,8 +833,9 @@ function mountSettings() {
     const bind = (id, key, num) => {
         const el = document.getElementById(id);
         el.value = s[key];
-        el.addEventListener('change', () => { s[key] = num ? Number(el.value) : el.value; saveS(); });
-        el.addEventListener('input', () => { if (el.tagName === 'INPUT') { s[key] = num ? Number(el.value) : el.value; saveS(); } });
+        const upd = () => { s[key] = num ? Number(el.value) : el.value; saveS(); };
+        el.addEventListener('change', upd);
+        if (el.tagName === 'INPUT') el.addEventListener('input', upd);
     };
     bind('pc_s_profile', 'profileId');
     bind('pc_s_call', 'callLang');
@@ -611,8 +845,12 @@ function mountSettings() {
     bind('pc_s_model', 'elevenModel');
     bind('pc_s_voice', 'defaultVoice');
     bind('pc_s_tokens', 'maxTokens', true);
+    bind('pc_s_commit', 'commitMs', true);
 
-    // 프로필 목록은 열 때마다 새로고침
+    const barge = document.getElementById('pc_s_barge');
+    barge.checked = !!s.bargeIn;
+    barge.addEventListener('change', () => { s.bargeIn = barge.checked; saveS(); });
+
     const refresh = () => {
         const sel = document.getElementById('pc_s_profile');
         sel.innerHTML = profileOptions();
@@ -637,7 +875,7 @@ jQuery(() => {
     mountButtons();
     const ctx = getContext();
     ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
-        if (call) { clearInterval(call.timer); try { call.audio?.pause(); } catch { /* noop */ } pauseMic(); call = null; }
+        endCall();
         closeOverlay();
     });
 });
