@@ -151,3 +151,11 @@
     justify-content: center; align-items: center;
     white-space: nowrap !important; writing-mode: horizontal-tb !important; text-align: center;
 }
+
+/* 알림(toast)이 전화 화면 뒤에 가려지지 않게 */
+#toast-container { z-index: 2147483647 !important; }
+.pc_err {
+    max-width: 90%; text-align: center; color: #b3363b; background: #fff; border: 1px solid #f0c9cc;
+    border-radius: 12px; padding: 12px 14px; font-size: .95rem; word-break: break-word;
+}
+.pc_connecting .pc_round { margin-top: 30px; width: 68px; height: 68px; font-size: 1.4rem; }

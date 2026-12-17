@@ -452,7 +452,9 @@ function connectingScreen(c) {
             <img class="pc_av huge" src="${esc(c.photo || '')}" onerror="this.style.visibility='hidden'">
             <div class="pc_cname">${esc(c.name)}</div>
             <div class="pc_connect_txt">연결중<span class="pc_dots"></span></div>
+            <button class="pc_round red" id="pc_cancel" title="취소"><i class="fa-solid fa-phone-slash"></i></button>
         </div>`);
+    document.getElementById('pc_cancel').onclick = hangUp;
 }
 
 async function startCall(c) {
@@ -466,9 +468,15 @@ async function startCall(c) {
     my.history.push({ role: 'user', content: '(The phone call connects. Answer the phone.)' });
     await turn(my, null);
     if (call === my && !my.rendered) {
-        call = null;
-        toastr.error('연결 실패');
-        openBook();
+        const msg = my.lastError || '응답이 비어 있어요. API 프로필/모델 설정을 확인해 주세요.';
+        endCall();
+        const el = overlay(`
+            <div class="pc_screen pc_connecting">
+                <div class="pc_cname">연결 실패</div>
+                <div class="pc_err">${esc(msg)}</div>
+                <button class="pc_pill solid" id="pc_errback">전화번호부로</button>
+            </div>`);
+        el.querySelector('#pc_errback').onclick = openBook;
     }
 }
 
@@ -666,8 +674,9 @@ async function turn(my, text) {
     } catch (e) {
         if (!alive()) return;
         if (!ac.signal.aborted) {
-            console.error(e);
-            toastr.error('응답 실패: ' + e.message);
+            console.error('[phone] 응답 실패', e);
+            my.lastError = e?.message || String(e);
+            toastr.error('응답 실패: ' + my.lastError);
         }
     }
     if (!alive()) return;
