@@ -10,3 +10,7 @@
 #pc_settings h4{margin:16px 0 5px}#pc_settings label{display:block;margin:8px 0}#pc_settings small{display:block;opacity:.7;margin:5px 0;line-height:1.4}.pc_card{border:1px solid var(--SmartThemeBorderColor,#444);border-radius:10px;padding:9px 11px;margin:9px 0}.pc_logsum{margin:6px 0;line-height:1.45;white-space:pre-wrap}
 @media(max-width:500px){#pc_phone{width:100vw;height:100dvh;max-height:100dvh;border:0;border-radius:0}#pc_call{padding-left:18px;padding-right:18px}.pc_round{width:62px;height:62px}}
 @media(max-height:620px){#pc_call{padding-top:8px}#pc_avatar{width:62px;height:62px}#pc_name{margin-top:5px}#pc_log{margin:7px 0 3px}#pc_btns{margin-top:8px}.pc_round{width:50px;height:50px}}
+
+#pc_fab{position:fixed;right:calc(16px + env(safe-area-inset-right));bottom:calc(18px + env(safe-area-inset-bottom));z-index:99990;width:54px;height:54px;border:0;border-radius:50%;background:#2f9e58;color:#fff;box-shadow:0 3px 14px rgba(0,0,0,.38);font-size:20px;display:flex;align-items:center;justify-content:center;cursor:pointer}
+#pc_fab:active{transform:scale(.96)}
+#pc_overlay{z-index:100000}
