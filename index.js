@@ -332,13 +332,15 @@ async function startCall(ct) {
     $('#pc_time').text('00:00'); $('#pc_log').empty(); $('#pc_interim').text('');
     show('#pc_connect');
 
-    rpPrefix = await captureRpPrompt();
+    $('#pc_cstatus').text('RP 컨텍스트 불러오는 중...');
+    rpPrefix = await Promise.race([captureRpPrompt(), sleep(10000).then(() => null)]);
     rpIsFallback = !rpPrefix;
     if (!rpPrefix) {
         rpPrefix = buildFallback(ct);
         toastr.warning('RP 프롬프트를 그대로 가져오지 못해 간단한 요약 컨텍스트로 진행합니다. (그룹 채팅 등)');
     }
     if (!inCall || token !== callToken) return;
+    $('#pc_cstatus').text('상대가 받는 중... (AI 응답 대기)');
     await aiTurn();
 }
 
@@ -384,6 +386,7 @@ async function aiTurn() {
         const raw = await streamAI(buildMessages(transcript.filter((t) => t !== entry)), onText);
         if (token !== callToken) return;
         onText(raw);
+        if (!started) throw new Error('AI가 빈 응답을 보냈습니다. 모델/프로필 설정을 확인하세요. (추론 모델은 토큰이 부족하면 빈 응답이 올 수 있어요)');
         if (!flushed) { const rem = entry.text.slice(cursor).trim(); if (rem) enqueue(rem); }
         if (S().lang !== 'ko' && entry.text && !entry.sub) translateSub(entry);
         await chain;
@@ -528,7 +531,7 @@ function buildOverlay() {
       <div id="pc_connect" class="pc_view">
         <div id="pc_cav" class="pc_avatar big"></div>
         <div id="pc_cname"></div>
-        <div class="pc_dim pc_pulse">연결 중...</div>
+        <div id="pc_cstatus" class="pc_dim pc_pulse">연결 중...</div>
         <button id="pc_chang" class="pc_round pc_red fa-solid fa-phone-slash" title="끊기"></button>
       </div>
       <div id="pc_call" class="pc_view">
