@@ -162,5 +162,3 @@
 
 #pc_overlay button, #pc_overlay .pc_row { touch-action: manipulation; pointer-events: auto; }
 #pc_overlay .pc_call, #pc_overlay .pc_edit { position: relative; z-index: 2; flex-shrink: 0; }
-
-.pc_ver { font-size: .8rem; font-weight: 500; color: #b9a3ac; margin-left: 6px; }
