@@ -42,7 +42,7 @@ function needSub() {
 /* ---------------- 채팅별 전화번호부 (chat metadata) ---------------- */
 
 function getBook() {
-    const md = getContext().chatMetadata;
+    const md = getContext().chatMetadata || (window.__pcFallbackMeta = window.__pcFallbackMeta || {});
     if (!md.phone_book) md.phone_book = { contacts: [], overrides: {} };
     if (!md.phone_book.contacts) md.phone_book.contacts = [];
     if (!md.phone_book.overrides) md.phone_book.overrides = {};
@@ -92,6 +92,22 @@ function overlay(html) {
 }
 const closeOverlay = () => document.getElementById('pc_overlay')?.remove();
 
+let bookList = [];
+let lastAct = 0;
+// 다른 확장/테마가 click을 막아도 동작하도록 pointerup 단계에서도 처리 (중복 방지 포함)
+function rowAction(ev) {
+    const btn = ev.target?.closest?.('#pc_overlay .pc_call, #pc_overlay .pc_edit');
+    if (!btn) return;
+    const row = btn.closest('.pc_row');
+    const c = bookList.find(x => x.id === row?.dataset.id);
+    if (!c) return;
+    const now = Date.now();
+    if (now - lastAct < 700) return;
+    lastAct = now;
+    if (btn.classList.contains('pc_call')) safeStart(c);
+    else openEditor(c);
+}
+
 function safeStart(c) {
     try {
         console.log('[phone] startCall', c);
@@ -107,6 +123,25 @@ function safeStart(c) {
 }
 
 function openBook() {
+    try {
+        openBookInner();
+    } catch (e) {
+        console.error('[phone] 전화번호부 오류', e);
+        toastr.error('전화번호부 오류: ' + (e?.message || e));
+        // 최소한의 화면이라도 열기
+        try {
+            const el = overlay(`
+                <div class="pc_screen">
+                    <div class="pc_top"><span></span><button class="pc_circle" id="pc_close"><i class="fa-solid fa-xmark"></i></button></div>
+                    <h1 class="pc_title">전화번호부</h1>
+                    <div class="pc_err">${esc(e?.message || e)}</div>
+                </div>`);
+            el.querySelector('#pc_close').onclick = closeOverlay;
+        } catch { /* noop */ }
+    }
+}
+
+function openBookInner() {
     const ctx = getContext();
     if (!ctx.chatId) { toastr.warning('먼저 채팅에 들어가 주세요.'); return; }
     const list = allContacts();
@@ -126,19 +161,12 @@ function openBook() {
                 <button class="pc_pill" id="pc_add">+ 추가</button>
                 <button class="pc_circle" id="pc_close"><i class="fa-solid fa-xmark"></i></button>
             </div>
-            <h1 class="pc_title">전화번호부</h1>
+            <h1 class="pc_title">전화번호부 <small class="pc_ver">v1.4</small></h1>
             <div class="pc_list">${rows || '<div class="pc_empty">연락처가 없어요. 추가 버튼으로 만들어 주세요.</div>'}</div>
         </div>`);
     el.querySelector('#pc_close').onclick = closeOverlay;
     el.querySelector('#pc_add').onclick = () => openEditor(null);
-    el.onclick = ev => {
-        const row = ev.target.closest('.pc_row');
-        if (!row) return;
-        const c = list.find(x => x.id === row.dataset.id);
-        if (!c) return;
-        if (ev.target.closest('.pc_call')) { ev.preventDefault(); safeStart(c); }
-        else if (ev.target.closest('.pc_edit')) { ev.preventDefault(); openEditor(c); }
-    };
+    bookList = list;
     el.onchange = async ev => {
         const inp = ev.target.closest('.pc_voice');
         if (!inp) return;
@@ -830,7 +858,7 @@ function mountSettings() {
     <div class="pc_settings">
         <div class="inline-drawer">
             <div class="inline-drawer-toggle inline-drawer-header">
-                <b>📞 전화 (Phone Call)</b>
+                <b>📞 전화 (Phone Call) v1.4</b>
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
@@ -900,10 +928,12 @@ function mountButtons() {
             <div class="fa-solid fa-phone extensionsMenuExtensionButton"></div>
             <span>전화</span>
         </div>`);
-    $('#pc_menu_btn').on('click', () => { $('#extensionsMenu').hide(); openBook(); });
+    $('#pc_menu_btn').on('click', () => { openBook(); });
 }
 
 jQuery(() => {
+    window.addEventListener('pointerup', rowAction, true);
+    window.addEventListener('click', rowAction, true);
     mountSettings();
     mountButtons();
     const ctx = getContext();
